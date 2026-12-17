@@ -1260,6 +1260,32 @@
           python random_shuffle_benchmark.py --sort --consume
           --num-partitions=1000 --partition-size=1e9
 
+    # About 8 output blocks per partition, so the reducer's merge cuts its
+    # runs; listed twice to show the spread between runs.
+    - __suffix__: disk_streaming_blocks
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+      run:
+        timeout: 10800
+        script: >
+          python random_shuffle_benchmark.py --sort --consume
+          --num-partitions=1000 --partition-size=1e9
+          --target-max-block-size=128e6
+
+    - __suffix__: disk_streaming_blocks_2
+      cluster:
+        byod:
+          runtime_env:
+            RAY_DATA_ENABLE_DISK_SHUFFLE: "1"
+      run:
+        timeout: 10800
+        script: >
+          python random_shuffle_benchmark.py --sort --consume
+          --num-partitions=1000 --partition-size=1e9
+          --target-max-block-size=128e6
+
 
 #######################
 # Batch inference tests

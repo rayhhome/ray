@@ -465,8 +465,58 @@ class DiskSortRunWriteFn:
         yield handle_to_block(handle)
 
 
+class _BenchPeakMemory:
+    """[temp, benchmark only] Samples this process's Arrow allocation, and its
+    USS on Linux, on a thread; ``peaks`` are the highest values seen."""
+
+    def __init__(self):
+        import threading
+
+        from ray.data._internal.util import MemoryProfiler
+
+        self._base_arrow = pa.total_allocated_bytes()
+        self._peak_arrow = self._base_arrow
+        self._uss = MemoryProfiler(0.1)
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._poll, daemon=True)
+
+    def _poll(self):
+        while not self._stop.wait(0.005):
+            self._peak_arrow = max(self._peak_arrow, pa.total_allocated_bytes())
+
+    def __enter__(self):
+        self._uss.__enter__()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        self._thread.join()
+        self._peak_arrow = max(self._peak_arrow, pa.total_allocated_bytes())
+        self._uss.__exit__(*exc)
+
+    def peaks(self):
+        """(peak Arrow bytes, Arrow bytes held at task start, peak USS or None)"""
+        return self._peak_arrow, self._base_arrow, self._uss.estimate_max_uss()
+
+
 @ray.remote  # pyrefly: ignore[no-matching-overload]
-def _disk_shuffle_reduce_task(
+def _disk_shuffle_reduce_task(*tables_by_input, partition_id: int, **kwargs):
+    """[temp, benchmark only] Runs the reduce task and reports its peak memory
+    to the benchmark's collector actor, when one exists."""
+    with _BenchPeakMemory() as memory:
+        # ``yield from`` forwards the executor's ``send`` to the inner task.
+        yield from _disk_shuffle_reduce_task_impl(
+            *tables_by_input, partition_id=partition_id, **kwargs
+        )
+    try:
+        collector = ray.get_actor("reduce_memory", namespace="sort_benchmark")
+    except ValueError:
+        return
+    collector.report.remote(partition_id, *memory.peaks())
+
+
+def _disk_shuffle_reduce_task_impl(
     *tables_by_input: Union[_NodeTable, _RunTable],
     partition_id: int,
     reduce_fn: ReduceFn,

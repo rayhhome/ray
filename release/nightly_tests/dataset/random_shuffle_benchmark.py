@@ -15,6 +15,40 @@ from ray.data.context import DataContext
 from ray.data.datasource import Datasource, ReadTask
 
 
+import time
+
+
+@ray.remote(num_cpus=0)
+class ReduceMemory:
+    """Collects each disk reduce task's peak memory (bytes)."""
+
+    def __init__(self):
+        self._peaks = {}
+
+    def report(self, partition_id, peak_arrow, base_arrow, peak_uss):
+        # A retried task reports again; keep its last attempt.
+        self._peaks[partition_id] = (peak_arrow, base_arrow, peak_uss)
+
+    def summary(self):
+        def stats(values):
+            values = np.array([v for v in values if v is not None], dtype=float)
+            if len(values) == 0:
+                return None
+            return {
+                "mean_gb": round(float(values.mean()) / 1e9, 3),
+                "p90_gb": round(float(np.percentile(values, 90)) / 1e9, 3),
+                "max_gb": round(float(values.max()) / 1e9, 3),
+            }
+
+        peaks = list(self._peaks.values())
+        return {
+            "reduce_tasks_reported": len(peaks),
+            "reduce_peak_arrow": stats(p[0] for p in peaks),
+            "reduce_arrow_at_start": stats(p[1] for p in peaks),
+            "reduce_peak_uss": stats(p[2] for p in peaks),
+        }
+
+
 class RandomIntRowDatasource(Datasource):
     """An example datasource that generates rows with random int64 keys and a
     row of the given byte size.
@@ -111,6 +145,13 @@ if __name__ == "__main__":
         "so blocks are freed as they are produced, as a streaming consumer would.",
     )
 
+    parser.add_argument(
+        "--target-max-block-size",
+        type=float,
+        default=1 * GiB,
+        help="Target size in bytes of the output blocks.",
+    )
+
     args = parser.parse_args()
 
     if args.limit_num_blocks is not None:
@@ -127,7 +168,7 @@ if __name__ == "__main__":
     )
 
     # Override target max-block size to avoid creating too many blocks
-    DataContext.get_current().target_max_block_size = 1 * GiB
+    DataContext.get_current().target_max_block_size = int(args.target_max_block_size)
     source = RandomIntRowDatasource()
     # Each row has an int64 key.
     num_rows_per_partition = partition_size // (8 + args.row_size_bytes)
@@ -159,7 +200,15 @@ if __name__ == "__main__":
     #
     # TODO: Re-enable this once `SHUFFLE_V2` supports random shuffles.
     benchmark = Benchmark(max_sched_loop_duration_s=None)
+    ray.init(ignore_reinit_error=True)
+    reduce_memory = ReduceMemory.options(
+        name="reduce_memory", namespace="sort_benchmark"
+    ).remote()
     benchmark.run_fn("main", run_benchmark, args)
+    # The last reduce tasks report without waiting for a reply.
+    time.sleep(3)
+    reduce_memory_summary = ray.get(reduce_memory.summary.remote())
+    print(f"Reduce task memory: {reduce_memory_summary}")
 
     ds = holder["ds"]
     ds_stats = ds.stats()
@@ -188,6 +237,7 @@ if __name__ == "__main__":
         "num_partitions": num_partitions,
         "partition_size": partition_size,
         "peak_driver_memory": maxrss,
+        **reduce_memory_summary,
     }
     benchmark.result["main"].update(results)
 
