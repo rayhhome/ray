@@ -387,20 +387,20 @@ def test_disk_sort_run_writer_sorts_and_chunks(tmp_path):
 
 
 def test_disk_sort_run_chunk_rows():
-    """Chunks are about 1/8 of a partition's share of the run, within the
+    """Chunks are about 1/4 of a partition's share of the run, within the
     64 KiB floor and the block size cap."""
     chunk_rows = disk_shuffle_tasks._sort_run_chunk_rows
     kib = 1024
-    # 8 MiB run, 4 partitions: 8 MiB / 32 = 256 KiB chunks of 1 KiB rows.
-    assert chunk_rows(8192, 8192 * kib, 4, 128 * 1024 * kib) == 256
+    # 8 MiB run, 4 partitions: 8 MiB / 16 = 512 KiB chunks of 1 KiB rows.
+    assert chunk_rows(8192, 8192 * kib, 4, 128 * 1024 * kib) == 512
     # A small run hits the floor: 64 KiB chunks.
     assert chunk_rows(8192, 512 * kib, 4, 128 * 1024 * kib) == 1024
     # A huge run hits the cap.
     assert chunk_rows(8192, 8192 * kib, 1, 1024 * kib) == 1024
     assert chunk_rows(5, 0, 4, 1024 * kib) == 5
     assert chunk_rows(0, 0, 4, 1024 * kib) == 1
-    # No block size cap (target_max_block_size=None): the 1/8 rule alone.
-    assert chunk_rows(8192, 8192 * kib, 1, None) == 1024
+    # No block size cap (target_max_block_size=None): the 1/4 rule alone.
+    assert chunk_rows(8192, 8192 * kib, 1, None) == 2048
 
 
 @pytest.mark.parametrize(
