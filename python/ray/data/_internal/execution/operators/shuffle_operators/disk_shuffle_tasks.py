@@ -1,3 +1,4 @@
+import contextlib
 import os
 import pickle
 import random
@@ -91,8 +92,57 @@ _DEFAULT_FETCH_THREADS = 16
 
 # Chunks per partition share of a sorted run: more chunks mean less over-fetch
 # (at most two partial chunks per run), fewer mean fewer IPC decodes per reducer.
-_SORT_RUN_CHUNKS_PER_PARTITION = 8
+_SORT_RUN_CHUNKS_PER_PARTITION = int(
+    # TEMP (benchmark only): lets one commit run several chunk counts.
+    os.environ.get("RAY_DATA_TMP_SORT_RUN_CHUNKS_PER_PARTITION", "8")
+)
 _SORT_RUN_MIN_CHUNK_BYTES = 64 * 1024
+
+# TEMP (benchmark only): per-phase timing of the disk shuffle reduce task,
+# reported to a named actor the benchmark script creates. Remove before merge.
+_REDUCE_PROBE_ENABLED = os.environ.get("RAY_DATA_TMP_SORT_REDUCE_PROBE") == "1"
+_REDUCE_PROBE_ACTOR = "sort_reduce_probe"
+
+
+class _ReducePhaseProbe:
+    """Sums seconds per phase of one reduce task. ``cpu`` is the whole
+    process's CPU time, so it must not span a phase that runs beside fetch
+    threads unless those are meant to count; ``thread_cpu`` is the calling
+    thread's only."""
+
+    def __init__(self):
+        self.row = {}
+
+    def add(self, key: str, value: float) -> None:
+        self.row[key] = self.row.get(key, 0.0) + value
+
+    @contextlib.contextmanager
+    def cpu(self, name: str):
+        cpu0, wall0 = time.process_time(), time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add(f"{name}_cpu_s", time.process_time() - cpu0)
+            self.add(f"{name}_wall_s", time.perf_counter() - wall0)
+
+    @contextlib.contextmanager
+    def thread_cpu(self, name: str):
+        cpu0, wall0 = time.thread_time(), time.perf_counter()
+        try:
+            yield
+        finally:
+            self.add(f"{name}_cpu_s", time.thread_time() - cpu0)
+            self.add(f"{name}_wall_s", time.perf_counter() - wall0)
+
+    def report(self) -> None:
+        if not _REDUCE_PROBE_ENABLED:
+            return
+        try:
+            actor = ray.get_actor(_REDUCE_PROBE_ACTOR)
+            ray.get(actor.report.remote(self.row), timeout=30)
+        except Exception:
+            # The probe must never fail a reduce task.
+            pass
 
 
 def _write_disk_shuffle_file(
@@ -508,7 +558,11 @@ def _disk_shuffle_reduce_task(
     start_time_s = time.perf_counter()
 
     num_inputs = len(tables_by_input)
-    inputs = [_partition_input(table, partition_id) for table in tables_by_input]
+    probe = _ReducePhaseProbe()
+    probe_task_cpu0 = time.process_time()
+    probe_arrow0 = pa.total_allocated_bytes()
+    with probe.cpu("lookup"):
+        inputs = [_partition_input(table, partition_id) for table in tables_by_input]
     sources_by_input: List[List[Any]] = [inp.sources for inp in inputs]
     schemas_by_input: List[Optional[pa.Schema]] = [inp.schema for inp in inputs]
     output_schema: Optional[pa.Schema] = next(
@@ -634,14 +688,32 @@ def _disk_shuffle_reduce_task(
                         )
                     )
                 tables_by_input = _with_typed_empty_inputs(tables_by_input)
-                for block in reduce_fn(partition_id, tables_by_input):
+                reduced = iter(reduce_fn(partition_id, tables_by_input))
+                while True:
+                    with probe.cpu("merge"):
+                        block = next(reduced, None)
+                    if block is None:
+                        break
+                    probe.row["arrow_peak_bytes"] = max(
+                        probe.row.get("arrow_peak_bytes", 0.0),
+                        pa.total_allocated_bytes() - probe_arrow0,
+                    )
                     if output_buffer is None:
                         # target_max_block_size=None: emit blocks as-is.
                         yield block
                     else:
-                        output_buffer.add_block(block)
-                        while output_buffer.has_next():
-                            yield output_buffer.next()
+                        with probe.cpu("output_buffer"):
+                            output_buffer.add_block(block)
+                        while True:
+                            with probe.cpu("output_buffer"):
+                                out = (
+                                    output_buffer.next()
+                                    if output_buffer.has_next()
+                                    else None
+                                )
+                            if out is None:
+                                break
+                            yield out
 
             def _reduce_output_blocks():
                 # O_RDWR: same fd serves ``os.pwrite`` from fetch threads AND
@@ -683,7 +755,13 @@ def _disk_shuffle_reduce_task(
                         random.Random(partition_id).shuffle(work)
 
                     local_node_id = ray.get_runtime_context().get_node_id()
-                    with ThreadPoolExecutor(max_workers=n_threads) as ex:
+                    probe.row["fetched_bytes"] = float(total_size)
+                    probe.row["runs"] = float(
+                        sum(len(group.members) for group in flat_groups)
+                    )
+                    with probe.cpu("fetch_decode"), ThreadPoolExecutor(
+                        max_workers=n_threads
+                    ) as ex:
                         futs = {
                             ex.submit(
                                 _fetch_members,
@@ -699,13 +777,14 @@ def _disk_shuffle_reduce_task(
                             fut.result()
                             base, size, group_idx = futs[fut]
                             if size > 0:
-                                records_by_group[group_idx] = _decode_records(
-                                    fd,
-                                    base,
-                                    size,
-                                    committed_token_by_map_id_by_group[group_idx],
-                                    _compression,
-                                )
+                                with probe.thread_cpu("decode"):
+                                    records_by_group[group_idx] = _decode_records(
+                                        fd,
+                                        base,
+                                        size,
+                                        committed_token_by_map_id_by_group[group_idx],
+                                        _compression,
+                                    )
 
                     # Decoded: unlink now so the kernel drops its dirty pages.
                     decoded_fd, fd = fd, -1
@@ -715,22 +794,32 @@ def _disk_shuffle_reduce_task(
                     except OSError:
                         pass
 
+                    probe.row["records"] = float(
+                        sum(len(group) for group in records_by_group)
+                    )
+                    probe.row["arrow_after_decode_bytes"] = float(
+                        pa.total_allocated_bytes() - probe_arrow0
+                    )
                     accum_tables_by_input: List[List[pa.Table]] = []
                     start = 0
-                    for inp, groups in zip(inputs, groups_by_input):
-                        end = start + len(groups)
-                        if inp.key_range is None:
-                            tables = _order_by_map_id(records_by_group[start:end])
-                        else:
-                            records = [
-                                rec
-                                for group in records_by_group[start:end]
-                                for rec in group
-                            ]
-                            records.sort(key=lambda rec: rec[0])
-                            tables = inp.key_range.trim_records(records)
-                        accum_tables_by_input.append(tables)
-                        start = end
+                    with probe.cpu("trim"):
+                        for inp, groups in zip(inputs, groups_by_input):
+                            end = start + len(groups)
+                            if inp.key_range is None:
+                                tables = _order_by_map_id(records_by_group[start:end])
+                            else:
+                                records = [
+                                    rec
+                                    for group in records_by_group[start:end]
+                                    for rec in group
+                                ]
+                                records.sort(key=lambda rec: rec[0])
+                                tables = inp.key_range.trim_records(records)
+                            accum_tables_by_input.append(tables)
+                            start = end
+                    probe.row["rows"] = float(
+                        sum(t.num_rows for ts in accum_tables_by_input for t in ts)
+                    )
                     # Chunks that trim to nothing leave an empty partition,
                     # the same as one with no sources.
                     if any(accum_tables_by_input):
@@ -738,8 +827,15 @@ def _disk_shuffle_reduce_task(
                     else:
                         yield from _no_input_blocks()
                     if output_buffer is not None:
-                        output_buffer.finalize()
-                        yield from output_buffer.iter_ready_blocks()
+                        with probe.cpu("output_buffer"):
+                            output_buffer.finalize()
+                        ready = output_buffer.iter_ready_blocks()
+                        while True:
+                            with probe.cpu("output_buffer"):
+                                out = next(ready, None)
+                            if out is None:
+                                break
+                            yield out
                 finally:
                     if fd >= 0:
                         os.close(fd)
@@ -751,3 +847,6 @@ def _disk_shuffle_reduce_task(
                 os.unlink(prefetch_file)
             except OSError:
                 pass
+        # Includes the time Ray spends storing each yielded block.
+        probe.row["task_cpu_s"] = time.process_time() - probe_task_cpu0
+        probe.report()

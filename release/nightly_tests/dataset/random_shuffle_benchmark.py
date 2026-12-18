@@ -110,6 +110,12 @@ if __name__ == "__main__":
         help="Iterate over the output and drop it instead of materializing it, "
         "so blocks are freed as they are produced, as a streaming consumer would.",
     )
+    parser.add_argument(
+        "--probe",
+        action="store_true",
+        help="TEMP: collect the per-phase timings each disk shuffle reduce task "
+        "reports when RAY_DATA_TMP_SORT_REDUCE_PROBE=1, and print their summary.",
+    )
 
     args = parser.parse_args()
 
@@ -133,6 +139,23 @@ if __name__ == "__main__":
     num_rows_per_partition = partition_size // (8 + args.row_size_bytes)
 
     holder = {}
+
+    probe = None
+    if args.probe:
+
+        @ray.remote(num_cpus=0)
+        class SortReduceProbe:
+            def __init__(self):
+                self._rows = []
+
+            def report(self, row):
+                self._rows.append(row)
+
+            def rows(self):
+                return self._rows
+
+        probe = SortReduceProbe.options(name="sort_reduce_probe").remote()
+        ray.get(probe.rows.remote())
 
     def run_benchmark(args):
         ds = ray.data.read_datasource(
@@ -189,6 +212,25 @@ if __name__ == "__main__":
         "partition_size": partition_size,
         "peak_driver_memory": maxrss,
     }
+
+    if probe is not None:
+        rows = ray.get(probe.rows.remote())
+        for row in rows:
+            # CPU of the fetch threads: the phase's process CPU minus the
+            # decoding the main thread did meanwhile.
+            row["fetch_cpu_s"] = row.get("fetch_decode_cpu_s", 0.0) - row.get(
+                "decode_cpu_s", 0.0
+            )
+        print(f"==== Sort reduce probe: {len(rows)} reports ====")
+        results["probe_reports"] = len(rows)
+        for key in sorted({key for row in rows for key in row}):
+            values = np.array([row.get(key, 0.0) for row in rows], dtype=np.float64)
+            p50, p90 = np.percentile(values, [50, 90])
+            print(
+                f"PROBE {key}: mean={values.mean():.6g} p50={p50:.6g} "
+                f"p90={p90:.6g} max={values.max():.6g} total={values.sum():.6g}"
+            )
+            results[f"probe_{key}_mean"] = float(values.mean())
     benchmark.result["main"].update(results)
 
     # Wait until after the stats have been printed to raise any exceptions.
