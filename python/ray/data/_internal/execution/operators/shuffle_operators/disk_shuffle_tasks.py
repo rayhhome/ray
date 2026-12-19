@@ -815,8 +815,15 @@ def _disk_shuffle_reduce_task(
                                 ]
                                 records.sort(key=lambda rec: rec[0])
                                 tables = inp.key_range.trim_records(records)
+                                del records
                             accum_tables_by_input.append(tables)
                             start = end
+                        # Only the trimmed tables may outlive this point: a chunk
+                        # the key range cut is otherwise held whole through the merge.
+                        records_by_group.clear()
+                    probe.row["arrow_after_trim_bytes"] = float(
+                        pa.total_allocated_bytes() - probe_arrow0
+                    )
                     probe.row["rows"] = float(
                         sum(t.num_rows for ts in accum_tables_by_input for t in ts)
                     )

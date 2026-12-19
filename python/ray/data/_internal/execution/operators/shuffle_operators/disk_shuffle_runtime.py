@@ -1303,14 +1303,22 @@ class _KeyRange:
         return offset, int(index.offsets[end - 1] + index.lengths[end - 1]) - offset
 
     def trim(self, tables: List[pa.Table]) -> List[pa.Table]:
-        """Drop the rows outside the range from one run's consecutive chunks."""
+        """Drop the rows outside the range from one run's consecutive chunks.
+        A chunk the range cuts comes back as a copy that shares no buffers
+        with the decoded chunk."""
         if not tables:
             return tables
         tables = list(tables)
+        edge_rows = {0: tables[0].num_rows, len(tables) - 1: tables[-1].num_rows}
         if self._lower is not None:
             tables[0] = _split_sorted(tables[0], self._lower, self._sort_key)[1]
         if self._upper is not None:
             tables[-1] = _split_sorted(tables[-1], self._upper, self._sort_key)[0]
+        for idx, num_rows in edge_rows.items():
+            if 0 < tables[idx].num_rows < num_rows:
+                # A slice would keep the whole decoded chunk alive through the
+                # merge, rows outside the range included.
+                tables[idx] = transform_pyarrow.combine_chunks(tables[idx], copy=True)
         return [t for t in tables if t.num_rows > 0]
 
     def trim_records(self, records: List[Tuple[int, pa.Table]]) -> List[pa.Table]:

@@ -67,6 +67,7 @@ from ray.data._internal.planner.plan_all_to_all_op import (
 )
 from ray.data.block import BlockAccessor, BlockMetadata
 from ray.data.context import DataContext, ShuffleStrategy
+from ray.data.extensions.tensor_extension import ArrowTensorArray
 from ray.data.tests.conftest import *  # noqa: F401, F403
 from ray.data.tests.conftest import noop_counter
 from ray.data.tests.util import run_op_tasks_sync
@@ -1007,6 +1008,71 @@ def test_key_range_trims_records_into_one_table_per_run():
     tables = key_range.trim_records(records)
 
     assert [t["a"].to_pylist() for t in tables] == [[3, 4, 5, 6, 7], [3, 4, 5, 6, 7]]
+
+
+def _shares_buffers(table: pa.Table, source: pa.Table) -> bool:
+    """Whether any buffer of ``table`` lies inside a buffer of ``source``."""
+
+    def buffers(t: pa.Table) -> List[pa.Buffer]:
+        return [
+            buf
+            for column in t.columns
+            for chunk in column.chunks
+            for buf in chunk.buffers()
+            if buf is not None and buf.size > 0
+        ]
+
+    spans = [(buf.address, buf.address + buf.size) for buf in buffers(source)]
+    return any(lo <= buf.address < hi for buf in buffers(table) for lo, hi in spans)
+
+
+@pytest.mark.parametrize(
+    "ranges, expected, copied",
+    [
+        pytest.param(
+            ((0, 6), (6, 7), (7, 12)),
+            [[3, 4, 5], [6], [7]],
+            [True, False, True],
+            id="first_and_last_chunk_cut",
+        ),
+        pytest.param(((0, 12),), [[3, 4, 5, 6, 7]], [True], id="one_chunk_cut_twice"),
+        pytest.param(
+            ((3, 6), (6, 8)),
+            [[3, 4, 5], [6, 7]],
+            [False, False],
+            id="chunks_end_on_the_bounds",
+        ),
+    ],
+)
+def test_key_range_trim_copies_only_the_chunks_it_cuts(ranges, expected, copied):
+    """A slice of a cut chunk would keep its rows outside the range alive for
+    as long as the reducer holds the trimmed table."""
+    key_range = _KeyRange(SortKey("a"), lower=(3,), upper=(8,))
+    chunks = [pa.table({"a": list(range(*r)), "b": list(range(*r))}) for r in ranges]
+
+    trimmed = key_range.trim(chunks)
+
+    assert [t["a"].to_pylist() for t in trimmed] == expected
+    assert [t["b"].to_pylist() for t in trimmed] == expected
+    assert [
+        not _shares_buffers(t, chunk) for t, chunk in zip(trimmed, chunks)
+    ] == copied
+
+
+def test_key_range_trim_copies_a_cut_tensor_column():
+    key_range = _KeyRange(SortKey("a"), lower=(1,), upper=None)
+    tensors = np.arange(12.0).reshape(4, 3)
+    chunk = pa.table({"a": [0, 1, 2, 3], "t": ArrowTensorArray.from_numpy(tensors)})
+
+    (trimmed,) = key_range.trim([chunk])
+
+    assert trimmed.schema == chunk.schema
+    assert trimmed["a"].to_pylist() == [1, 2, 3]
+    np.testing.assert_array_equal(
+        np.stack(trimmed["t"].combine_chunks().to_numpy(zero_copy_only=False)),
+        tensors[1:],
+    )
+    assert not _shares_buffers(trimmed, chunk)
 
 
 def test_sort_reduce_fn_keeps_schema_for_empty_partition():
